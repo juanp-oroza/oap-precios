@@ -1,0 +1,5 @@
+# PDFs originales: pesan ~0,5 MB cada uno; data/raw guarda su contenido en CSV
+data/pdf/
+__pycache__/
+*.pyc
+.venv/

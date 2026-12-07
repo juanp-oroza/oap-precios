@@ -1,0 +1,136 @@
+# Precios mayoristas diarios de productos agropecuarios en Bolivia (OAP)
+
+**Base de datos de precios mayoristas diarios de 51 productos agropecuarios y agroindustriales
+en 10 ciudades de Bolivia, construida a partir de los boletines en PDF del Observatorio
+Agroambiental y Productivo (OAP) y actualizada automáticamente cada día hábil.**
+
+El OAP publica un boletín en PDF por día hábil, y cada uno trae la semana en curso (de lunes a viernes).
+Los datos no se pueden descargar como serie de tiempo. Este proyecto descarga los boletines,
+lee sus tablas y las convierte en un CSV en formato largo, listo para análisis.
+
+| | |
+|---|---|
+| **Boletines procesados** | 233 (enero – diciembre 2026) |
+| **Cobertura** | La Paz y Santa Cruz: ene-2026 → hoy · El Alto, Cochabamba, Tarija, Sucre, Potosí, Oruro, Cobija y Trinidad: 20-jul-2026 → hoy |
+| **Frecuencia** | Diaria (días hábiles) |
+| **Actualización** | Automática, de lunes a viernes a las 19:40 (hora de Bolivia), vía GitHub Actions |
+| **Fuente original** | Ministerio de Producción Sostenible, Medio Ambiente y Agua – OAP, [oap.produccion.gob.bo](https://oap.produccion.gob.bo/boletin-diario-page/) |
+| **Autor** | Juan Pablo Oroza Zambrana |
+
+---
+
+## Contenido
+
+| Archivo | Unidad de observación | Filas* | Contenido |
+|---|---|---:|---|
+| `data/precios_diarios.csv` | día × ciudad × producto | 63.444 | Precio mayorista en bolivianos |
+| `data/productos.csv` | producto × unidad | 54 | Catálogo: categoría, unidad de venta, periodo y ciudades con dato |
+| `data/raw/*.csv` | registro del boletín | — | Contenido de cada boletín tal como viene en el PDF, sin consolidar |
+| `data/registro_descargas.csv` | boletín | — | Boletines procesados, estado (`ok`, `404`, `error`) y número de registros |
+| `OAP_precios.xlsx` | — | — | Datos largos más una hoja por ciudad (fechas en filas, productos en columnas) |
+
+\* Al 4 de diciembre de 2026.
+
+### Diccionario de `precios_diarios.csv`
+
+| Variable | Descripción |
+|---|---|
+| `fecha` | Día al que corresponde el precio (AAAA-MM-DD) |
+| `ciudad` | LA PAZ, SANTA CRUZ, EL ALTO, COCHABAMBA, TARIJA, SUCRE, POTOSI, ORURO, COBIJA, TRINIDAD |
+| `categoria` | TUBERCULOS - RAICES, HORTALIZAS, FRUTAS, CARNES - HUEVOS, GRANOS - AGROINDUSTRIALES |
+| `producto` | Producto y su característica, tal como aparece en el boletín (p. ej. `Papa Desiree (Mediana)`) |
+| `unidad` | Unidad de venta mayorista: `1 @` (arroba), `1 qq.` (quintal), `100 unid.`, `1 Kg.`, `Caja 21 Kg.`, etc. |
+| `precio_bs` | Precio mayorista en bolivianos por esa unidad. Vacío = "n.s.r." (no se registró) |
+| `boletin` | Boletín del que se tomó el dato |
+
+**Categorías y productos:** tubérculos y raíces (papa Desiree, papa Huaycha, yuca), hortalizas (ajo,
+ají, arveja, cebolla, haba, locoto, choclo, nabo, pimentón, tomate, vainita, zanahoria, zapallo), frutas
+(banana, limón, manzana, palta, papaya, piña, plátano), carnes y huevos (pollo, cerdo, res, huevo,
+pacú, sábalo) y granos y agroindustriales (aceite, arroz, azúcar, café, chuño, fideo, fréjol, harina,
+manteca, maní, maíz, quinua, sorgo, soya, trigo, tunta).
+
+---
+
+## Metodología
+
+1. **Descarga.** El script recorre el listado paginado del OAP, identifica los PDF
+   `BOLETIN_DIARIO_AAAA-MM-DD.pdf` y descarga solo los nuevos. `registro_descargas.csv` evita repetir descargas.
+2. **Extracción.** Cada página del PDF trae dos ciudades lado a lado. Para cada ciudad hay una columna por día de la
+   semana y otra con la variación semanal, que se descarta. Con `pdfplumber`, cada valor se asigna a su día según su
+   posición horizontal, tomando como referencia la fila de fechas del encabezado. Así el lector funciona con el
+   formato de 1 página (enero–julio) y con el de 5 páginas (desde el 20 de julio).
+3. **Normalización.** Se interpretan los separadores de miles (`1.050.00` → 1050), se unifican los nombres de ciudad
+   (`POTOSÍ` → `POTOSI`) y las variantes de unidad (`@` → `1 @`, `kg.` → `1 Kg.`).
+4. **Consolidación.** Un mismo día aparece en todos los boletines posteriores de esa semana. Para cada
+   (fecha, ciudad, producto) se toma el boletín **más reciente** que tenga dato.
+
+---
+
+## Limitaciones conocidas
+
+- **Huecos de la fuente:** La Paz no tiene precios entre enero y abril de 2026, y muy pocos en mayo.
+  En total, el 22% de las observaciones son "n.s.r.". Los boletines del 1 y 2 de enero, 1 de mayo y 4 y 5 de junio
+  figuran en el listado, pero el servidor responde 404.
+- **Cambios de unidad:** algunos productos cambiaron de unidad durante el año: el tomate pasó de `Caja 21 Kg.`
+  a `Kg.`, el aceite envasado de `12 Unid. (900 c.c.)` a `Botella 900 cc.` y la harina importada de
+  `SACO 50 Kg.` a `SACO 46 Kg.`. **Filtra siempre por `producto` y `unidad`** antes de armar una serie.
+- **Errores de la fuente:** hay valores atípicos que vienen así en el PDF original. Por ejemplo, el huevo en Oruro
+  aparece a Bs 9.900–10.200 por 300 unidades la semana del 17 al 21 de agosto de 2026, cuando lo normal es ~Bs 300.
+  No se corrigen.
+- **Primera carga:** los datos iniciales (hasta el 4-dic-2026) se extrajeron con el mismo método de posiciones
+  desde el navegador, y para los días repetidos se pudo tomar un boletín de la misma semana que no es el último.
+  Para rehacer todo con el script, borra `data/raw` y `data/registro_descargas.csv` y ejecuta
+  `python oap_precios.py --historico`.
+- Ante cualquier diferencia, **prevalecen los boletines oficiales del OAP**.
+
+---
+
+## Uso
+
+Requiere Python 3.10 o superior.
+
+```
+pip install -r requirements.txt
+
+python oap_precios.py               # boletines nuevos (uso diario)
+python oap_precios.py --historico   # recorre todo el listado
+python oap_precios.py --reprocesar  # vuelve a leer los PDF de data/pdf (sin internet)
+python oap_precios.py --consolidar  # solo regenera el CSV y el Excel desde data/raw
+python oap_precios.py --reintentar  # vuelve a probar los boletines que dieron 404
+```
+
+El servidor del OAP se satura si se le piden muchos PDF seguidos. Por eso el script espera 1,5 s entre descargas.
+
+Ejemplo en Python:
+
+```python
+import pandas as pd
+
+df = pd.read_csv("data/precios_diarios.csv", parse_dates=["fecha"])
+papa = df[(df.producto == "Papa Huaycha o Imilla (Mediana)") & (df.unidad == "1 @")]
+papa.pivot(index="fecha", columns="ciudad", values="precio_bs").plot(title="Papa Huaycha (Bs/arroba)")
+```
+
+---
+
+## Posibles aplicaciones
+
+- Dispersión de precios entre ciudades e integración de mercados (ley de un solo precio).
+- Transmisión de shocks: bloqueos de carreteras, escasez de combustible, heladas o sequías.
+- Inflación de alimentos de alta frecuencia frente al IPC del INE.
+- Márgenes entre zonas productoras (Santa Cruz, Cochabamba) y zonas de consumo (La Paz, El Alto, Oruro).
+- Efecto del tipo de cambio y de la brecha cambiaria sobre los precios de productos importados (harina, aceite).
+
+---
+
+## Cómo citar
+
+> Oroza Zambrana, J. P. (2026). *Precios mayoristas diarios de productos agropecuarios en Bolivia (OAP)* [Base de datos].
+> GitHub. Fuente original: Observatorio Agroambiental y Productivo, Ministerio de Producción Sostenible, Medio Ambiente y Agua.
+
+## Licencia
+
+- Código (`*.py`): MIT.
+- Datos (`data/`, `OAP_precios.xlsx`): CC BY 4.0, citando al autor y al OAP como fuente original.
+
+Este proyecto es independiente y no está afiliado al Ministerio ni al OAP.
