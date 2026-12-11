@@ -11,7 +11,7 @@ lee sus tablas y las convierte en un CSV en formato largo, listo para análisis.
 | | |
 |---|---|
 | **Boletines procesados** | 233 (enero – diciembre 2026) |
-| **Cobertura** | La Paz y Santa Cruz: ene-2026 → hoy · El Alto, Cochabamba, Tarija, Sucre, Potosí, Oruro, Cobija y Trinidad: 20-jul-2026 → hoy |
+| **Cobertura con precios** | Santa Cruz: 5-ene-2026 → hoy · La Paz: 19-may-2026 → hoy · El Alto, Tarija, Sucre, Potosí, Oruro, Cobija y Trinidad: 20-jul-2026 → hoy · Cochabamba: 4-ago-2026 → hoy (regular desde el 17-ago) |
 | **Frecuencia** | Diaria (días hábiles) |
 | **Actualización** | Automática, de lunes a viernes a las 19:40 (hora de Bolivia), vía GitHub Actions |
 | **Fuente original** | Ministerio de Producción Sostenible, Medio Ambiente y Agua – OAP, [oap.produccion.gob.bo](https://oap.produccion.gob.bo/boletin-diario-page/) |
@@ -68,7 +68,11 @@ manteca, maní, maíz, quinua, sorgo, soya, trigo, tunta).
 
 ## Limitaciones conocidas
 
-- **Huecos de la fuente:** La Paz no tiene precios entre enero y abril de 2026, y muy pocos en mayo.
+- **Filas sin precio al inicio:** los boletines de enero a julio traen solo La Paz y Santa Cruz, y en esos
+  boletines La Paz figura como "n.s.r." (no se registró) en todas las columnas hasta el 18 de mayo de 2026.
+  Desde el 20 de julio se suman las otras 8 ciudades, pero Cochabamba también figura como "n.s.r." hasta el
+  4 de agosto. El CSV conserva esas filas con `precio_bs` vacío porque así vienen en el PDF. Para series de
+  tiempo, usa cada ciudad desde su fecha de inicio (tabla de arriba) o descarta las filas sin precio.
   En total, el 22% de las observaciones son "n.s.r.". Los boletines del 1 y 2 de enero, 1 de mayo y 4 y 5 de junio
   figuran en el listado, pero el servidor responde 404.
 - **Cambios de unidad:** algunos productos cambiaron de unidad durante el año: el tomate pasó de `Caja 21 Kg.`
