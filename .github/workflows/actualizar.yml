@@ -26,9 +26,10 @@ jobs:
         run: python oap_precios.py
 
       - name: Guardar cambios
+        if: always()
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
-          git add data OAP_precios.xlsx
+          git add data OAP_precios.xlsx status.json
           git diff --cached --quiet || git commit -m "Datos OAP $(date -u +%Y-%m-%d)"
           git push
