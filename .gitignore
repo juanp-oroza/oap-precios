@@ -3,3 +3,6 @@ data/pdf/
 __pycache__/
 *.pyc
 .venv/
+
+# logs locales del scraper
+logs/

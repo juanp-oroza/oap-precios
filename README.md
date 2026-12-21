@@ -105,6 +105,18 @@ python oap_precios.py --reintentar  # vuelve a probar los boletines que dieron 4
 
 El servidor del OAP se satura si se le piden muchos PDF seguidos. Por eso el script espera 1,5 s entre descargas.
 
+### Monitoreo
+
+Al final de cada corrida el script escribe `status.json` (UTF-8) con `ultima_ejecucion_inicio`,
+`ultima_ejecucion_fin`, `estado` (`ok` / `parcial` / `error`), `registros_obtenidos` (registros leídos de los
+boletines nuevos), `fecha_dato_mas_reciente` (última fecha con precio en el CSV), `campos_faltantes_o_nulos` y
+`mensaje_error`. Es `parcial` si un boletín dio 404, error o vino sin datos, si falta un campo crítico, si una
+ciudad no trae ningún precio en la última fecha, o si el dato más reciente tiene más de 7 días; en ese último caso
+el script sale con código 2. Una falla sale con código 1. El log va a `logs/oap_precios.log` (rotativo, UTF-8).
+
+`python oap_precios.py --registrar` agrega o actualiza la entrada `oap-precios` en
+`..\scrapers_registry.json`, sin tocar las de los otros scrapers.
+
 Ejemplo en Python:
 
 ```python

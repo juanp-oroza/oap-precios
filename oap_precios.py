@@ -31,7 +31,11 @@ import sys
 import time
 import unicodedata
 from collections import defaultdict
-from datetime import datetime
+import json
+import logging
+import traceback
+from logging.handlers import RotatingFileHandler
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pdfplumber
@@ -49,6 +53,30 @@ REGISTRO = DATA / "registro_descargas.csv"
 SALIDA = DATA / "precios_diarios.csv"
 CATALOGO = DATA / "productos.csv"
 EXCEL = RAIZ / "OAP_precios.xlsx"
+STATUS = RAIZ / "status.json"
+LOG_DIR = RAIZ / "logs"
+LOG = LOG_DIR / "oap_precios.log"
+# registro central de scrapers (solo existe en la PC del autor; en GitHub Actions se omite)
+REGISTRY = RAIZ.parent / "scrapers_registry.json"
+DIAS_MAX_SIN_DATOS = 7      # si el dato más reciente es más viejo, la corrida no es "ok"
+
+log = logging.getLogger("oap_precios")
+
+
+def configurar_log() -> None:
+    LOG_DIR.mkdir(parents=True, exist_ok=True)
+    fmt = logging.Formatter("%(asctime)s %(levelname)s %(message)s", "%Y-%m-%d %H:%M:%S")
+    archivo = RotatingFileHandler(LOG, maxBytes=2_000_000, backupCount=5, encoding="utf-8")
+    archivo.setFormatter(fmt)
+    consola = logging.StreamHandler(sys.stdout)
+    consola.setFormatter(logging.Formatter("%(message)s"))
+    log.handlers[:] = [archivo, consola]
+    log.setLevel(logging.INFO)
+
+TZ_BO = timezone(timedelta(hours=-4))          # Bolivia no tiene horario de verano
+CAMPOS_CRITICOS = ["fecha", "ciudad", "producto", "unidad", "precio_bs"]
+CIUDADES = ["LA PAZ", "SANTA CRUZ", "EL ALTO", "COCHABAMBA", "TARIJA", "SUCRE",
+            "POTOSI", "ORURO", "COBIJA", "TRINIDAD"]
 
 # algunos archivos traen sufijo: BOLETIN_DIARIO_2026-10-02-1.pdf
 RE_PDF = re.compile(r'href="(https://oap\.produccion\.gob\.bo/wp-content/uploads/[^"]*?/'
@@ -60,7 +88,7 @@ CAMPOS_RAW = ["fecha", "ciudad", "categoria", "producto", "unidad", "precio_bs"]
 # --------------------------------------------------------------------------- #
 # Descarga
 # --------------------------------------------------------------------------- #
-def _get(url: str, intentos: int = 3, **kw) -> requests.Response:
+def _get(url: str, intentos: int = 4, **kw) -> requests.Response:
     for i in range(intentos):
         try:
             r = requests.get(url, headers=UA, timeout=60, **kw)
@@ -68,8 +96,8 @@ def _get(url: str, intentos: int = 3, **kw) -> requests.Response:
                 return r
         except requests.RequestException:
             pass
-        time.sleep(2 * (i + 1))
-    raise RuntimeError(f"No se pudo descargar {url}")
+        time.sleep(2 ** (i + 1))       # 2, 4, 8 s
+    raise RuntimeError(f"No se pudo descargar {url} tras {intentos} intentos")
 
 
 def listar_boletines(conocidos: set[str], historico: bool) -> list[tuple[str, str]]:
@@ -279,14 +307,20 @@ def consolidar(excel: bool = True) -> int:
 
     if excel:
         exportar_excel(filas)
+    global FECHA_MAS_RECIENTE
+    con_precio = [r["fecha"] for r in filas if r["precio_bs"] != ""]
+    FECHA_MAS_RECIENTE = max(con_precio) if con_precio else None
     return len(filas)
+
+
+FECHA_MAS_RECIENTE: str | None = None
 
 
 def exportar_excel(filas: list[dict]) -> None:
     try:
         import pandas as pd
     except ImportError:
-        print("  (pandas no instalado: se omite el Excel)")
+        log.info("  (pandas no instalado: se omite el Excel)")
         return
     df = pd.DataFrame(filas)
     df["precio_bs"] = pd.to_numeric(df["precio_bs"], errors="coerce")
@@ -303,61 +337,206 @@ def exportar_excel(filas: list[dict]) -> None:
 # --------------------------------------------------------------------------- #
 # Programa principal
 # --------------------------------------------------------------------------- #
-def procesar(boletin: str, ruta_pdf: Path, reg: dict, url: str = "") -> None:
+def procesar(boletin: str, ruta_pdf: Path, reg: dict, url: str = "") -> tuple[list[dict], list[str]]:
     registros, avisos = parsear_pdf(ruta_pdf)
     guardar_raw(boletin, registros)
     for a in avisos[:5]:
-        print(f"    aviso {boletin}: {a}")
+        log.info(f"    aviso {boletin}: {a}")
     reg[boletin] = {"boletin": boletin, "url": url or reg.get(boletin, {}).get("url", ""),
                     "estado": "ok" if registros else "sin_datos",
                     "registros": len(registros),
                     "fecha_proceso": datetime.now().isoformat(timespec="seconds")}
-    print(f"  {boletin}: {len(registros)} registros")
+    log.info(f"  {boletin}: {len(registros)} registros")
+    return registros, avisos
 
 
-def main() -> None:
+# --------------------------------------------------------------------------- #
+# Estado de la corrida (status.json)
+# --------------------------------------------------------------------------- #
+def _ahora() -> str:
+    return datetime.now(TZ_BO).isoformat(timespec="seconds")
+
+
+def revisar_campos(registros: list[dict]) -> list[str]:
+    """Campos críticos que fallaron o vinieron vacíos en los registros de esta corrida.
+
+    - fecha, ciudad, producto, unidad: se marcan si vienen vacíos en algún registro.
+    - precio_bs: "n.s.r." es normal en filas sueltas, así que solo se marca por ciudad,
+      cuando una ciudad no trae ningún precio en la fecha más reciente leída
+      ("precio_bs:COCHABAMBA"), o cuando una ciudad no aparece en esa fecha
+      ("ciudad:ORURO ausente")."""
+    if not registros:
+        return []
+    faltan = [c for c in CAMPOS_CRITICOS[:-1] if any(not str(r.get(c) or "").strip() for r in registros)]
+    ultima = max(r["fecha"] for r in registros if r.get("fecha"))
+    del_dia = [r for r in registros if r.get("fecha") == ultima]
+    por_ciudad: dict[str, list] = defaultdict(list)
+    for r in del_dia:
+        por_ciudad[normalizar_ciudad(r["ciudad"])].append(r.get("precio_bs"))
+    for c in CIUDADES:
+        if c not in por_ciudad:
+            faltan.append(f"ciudad:{c} ausente")
+        elif all(v in (None, "") for v in por_ciudad[c]):
+            faltan.append(f"precio_bs:{c}")
+    return faltan
+
+
+def escribir_status(estado: dict) -> None:
+    STATUS.write_text(json.dumps(estado, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+
+# --------------------------------------------------------------------------- #
+# Registro central de scrapers (scrapers_registry.json)
+# --------------------------------------------------------------------------- #
+ENTRADA_REGISTRO = {
+    "id": "oap-precios",
+    "nombre": "OAP – Precios mayoristas diarios de productos agropecuarios",
+    "fuente": LISTADO,
+    # Corre en GitHub Actions, no en el Programador de tareas de Windows
+    "tarea_windows": None,
+    "ejecucion": "GitHub Actions: .github/workflows/actualizar.yml (repo juanp-oroza/oap-precios); "
+                 "los datos y status.json llegan a la PC con git pull",
+    "ruta_proyecto": str(RAIZ),
+    "ruta_logs": str(LOG_DIR),
+    "archivo_status": str(STATUS),
+    "archivos_salida": [str(SALIDA), str(CATALOGO), str(REGISTRO), str(EXCEL)],
+    "frecuencia_esperada": "diaria, lunes a viernes a las 19:40 (hora de Bolivia); "
+                           "el OAP publica un boletín por día hábil",
+    "campos_criticos": CAMPOS_CRITICOS,
+    "campo_fecha_dato": "fecha",
+    "clave_primaria": ["fecha", "ciudad", "producto"],
+    "regla_estado": "error = excepción en la corrida o CSV sin precios; parcial = boletín con 404/error/sin datos, "
+                    "aviso del lector, campo crítico vacío, ciudad sin precios en la última fecha, o dato más "
+                    f"reciente con más de {DIAS_MAX_SIN_DATOS} días (sale con código 2); ok = lo demás",
+}
+
+
+def registrar(ruta: Path = REGISTRY) -> None:
+    """Agrega o actualiza SOLO la entrada de este scraper; las demás quedan intactas."""
+    if ruta.exists():
+        datos = json.loads(ruta.read_text(encoding="utf-8-sig"))
+    else:
+        datos = {"scrapers": []}
+    lista = datos if isinstance(datos, list) else datos.setdefault("scrapers", [])
+    if not isinstance(lista, list):
+        raise ValueError(f"Formato inesperado en {ruta}: 'scrapers' no es una lista")
+    for i, e in enumerate(lista):
+        if isinstance(e, dict) and (e.get("id") or e.get("nombre")) == ENTRADA_REGISTRO["id"]:
+            lista[i] = {**e, **ENTRADA_REGISTRO}
+            break
+    else:
+        lista.append(ENTRADA_REGISTRO)
+    tmp = ruta.with_name(ruta.name + ".tmp")
+    tmp.write_text(json.dumps(datos, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    tmp.replace(ruta)
+    log.info(f"Entrada '{ENTRADA_REGISTRO['id']}' actualizada en {ruta}")
+
+
+def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--historico", action="store_true", help="recorrer todo el listado de boletines")
     ap.add_argument("--reprocesar", action="store_true", help="volver a leer los PDF de data/pdf")
     ap.add_argument("--consolidar", action="store_true", help="solo regenerar las salidas desde data/raw")
     ap.add_argument("--reintentar", action="store_true", help="volver a intentar boletines con error/404")
     ap.add_argument("--sin-excel", action="store_true")
+    ap.add_argument("--registrar", action="store_true",
+                    help="solo agregar/actualizar la entrada en scrapers_registry.json")
     a = ap.parse_args()
+    configurar_log()
+    if a.registrar:
+        registrar()
+        return 0
 
-    for d in (DATA, PDF_DIR, RAW_DIR):
-        d.mkdir(parents=True, exist_ok=True)
-    reg = leer_registro()
+    inicio = _ahora()
+    leidos: list[dict] = []        # registros leídos de los PDF en esta corrida
+    problemas: list[str] = []      # boletines con 404, error o sin datos, y avisos del lector
+    error = None
+    try:
+        for d in (DATA, PDF_DIR, RAW_DIR):
+            d.mkdir(parents=True, exist_ok=True)
+        reg = leer_registro()
 
-    if a.reprocesar:
-        for ruta in sorted(PDF_DIR.glob("BOLETIN_DIARIO_*.pdf")):
-            procesar(ruta.stem.upper(), ruta, reg)
-        guardar_registro(reg)
-    elif not a.consolidar:
-        hechos = {k for k, v in reg.items() if v["estado"] == "ok"
-                  or (v["estado"] == "404" and not a.reintentar)}
-        lista = listar_boletines(hechos, a.historico)
-        pendientes = [(b, u) for b, u in lista if b not in hechos]
-        print(f"Boletines en el listado: {len(lista)} · pendientes: {len(pendientes)}")
-        for boletin, url in pendientes:
-            r = _get(url)
-            if r.status_code == 404:
-                reg[boletin] = {"boletin": boletin, "url": url, "estado": "404", "registros": 0,
-                                "fecha_proceso": datetime.now().isoformat(timespec="seconds")}
-                print(f"  {boletin}: el PDF no existe en el servidor (404)")
-                continue
-            ruta = PDF_DIR / f"{boletin}.pdf"
-            ruta.write_bytes(r.content)
-            try:
-                procesar(boletin, ruta, reg, url)
-            except Exception as e:                       # PDF dañado o formato nuevo
-                reg[boletin] = {"boletin": boletin, "url": url, "estado": f"error: {e}"[:200],
-                                "registros": 0, "fecha_proceso": datetime.now().isoformat(timespec="seconds")}
-                print(f"  {boletin}: ERROR {e}")
-            time.sleep(1.5)     # el servidor del OAP se satura con muchas descargas seguidas
-        guardar_registro(reg)
+        if a.reprocesar:
+            for ruta in sorted(PDF_DIR.glob("BOLETIN_DIARIO_*.pdf")):
+                recs, avisos = procesar(ruta.stem.upper(), ruta, reg)
+                leidos += recs
+                problemas += [f"{ruta.stem}: {x}" for x in avisos]
+            guardar_registro(reg)
+        elif not a.consolidar:
+            hechos = {k for k, v in reg.items() if v["estado"] == "ok"
+                      or (v["estado"] == "404" and not a.reintentar)}
+            lista = listar_boletines(hechos, a.historico)
+            pendientes = [(b, u) for b, u in lista if b not in hechos]
+            log.info(f"Boletines en el listado: {len(lista)} · pendientes: {len(pendientes)}")
+            for boletin, url in pendientes:
+                r = _get(url)
+                if r.status_code == 404:
+                    reg[boletin] = {"boletin": boletin, "url": url, "estado": "404", "registros": 0,
+                                    "fecha_proceso": datetime.now().isoformat(timespec="seconds")}
+                    log.info(f"  {boletin}: el PDF no existe en el servidor (404)")
+                    problemas.append(f"{boletin}: 404")
+                    continue
+                ruta = PDF_DIR / f"{boletin}.pdf"
+                ruta.write_bytes(r.content)
+                try:
+                    recs, avisos = procesar(boletin, ruta, reg, url)
+                    leidos += recs
+                    problemas += [f"{boletin}: {x}" for x in avisos]
+                    if not recs:
+                        problemas.append(f"{boletin}: sin datos")
+                except Exception as e:                       # PDF dañado o formato nuevo
+                    reg[boletin] = {"boletin": boletin, "url": url, "estado": f"error: {e}"[:200],
+                                    "registros": 0, "fecha_proceso": datetime.now().isoformat(timespec="seconds")}
+                    log.error(f"  {boletin}: ERROR {e}")
+                    problemas.append(f"{boletin}: error {e}")
+                time.sleep(1.5)     # el servidor del OAP se satura con muchas descargas seguidas
+            guardar_registro(reg)
 
-    n = consolidar(excel=not a.sin_excel)
-    print(f"precios_diarios.csv: {n} filas")
+        n = consolidar(excel=not a.sin_excel)
+        log.info(f"precios_diarios.csv: {n} filas")
+    except Exception as e:
+        error = f"{type(e).__name__}: {e}"[:300]
+        log.error("Falla de la corrida:\n%s", traceback.format_exc())
+
+    global FECHA_MAS_RECIENTE
+    if FECHA_MAS_RECIENTE is None and SALIDA.exists():      # la consolidación falló: usar el CSV anterior
+        try:
+            with SALIDA.open(encoding="utf-8") as f:
+                FECHA_MAS_RECIENTE = max((r["fecha"] for r in csv.DictReader(f) if r["precio_bs"]), default=None)
+        except Exception:
+            pass
+    campos = revisar_campos(leidos)
+    if FECHA_MAS_RECIENTE is None and error is None:
+        error = "No hay ningún precio en precios_diarios.csv"
+    elif FECHA_MAS_RECIENTE and error is None:
+        atraso = (datetime.now(TZ_BO).date() - datetime.strptime(FECHA_MAS_RECIENTE, "%Y-%m-%d").date()).days
+        if atraso > DIAS_MAX_SIN_DATOS:
+            problemas.insert(0, f"el dato más reciente tiene {atraso} días (límite {DIAS_MAX_SIN_DATOS})")
+    if error:
+        estado = "error"
+    elif problemas or campos:
+        estado = "parcial"
+    else:
+        estado = "ok"
+    if error is None and problemas:
+        error = "; ".join(problemas[:10]) + (f" (y {len(problemas) - 10} más)" if len(problemas) > 10 else "")
+    escribir_status({
+        "ultima_ejecucion_inicio": inicio,
+        "ultima_ejecucion_fin": _ahora(),
+        "estado": estado,
+        "registros_obtenidos": len(leidos),
+        "fecha_dato_mas_reciente": FECHA_MAS_RECIENTE,
+        "campos_faltantes_o_nulos": campos,
+        "mensaje_error": error,
+    })
+    nivel = logging.INFO if estado == "ok" else logging.WARNING if estado == "parcial" else logging.ERROR
+    log.log(nivel, f"status.json: {estado} · {len(leidos)} registros · dato más reciente {FECHA_MAS_RECIENTE}"
+                   + (f" · {error}" if error else ""))
+    if estado == "error":
+        return 1
+    if any(p.startswith("el dato más reciente") for p in problemas):
+        return 2                     # no hay datos donde debería haberlos
+    return 0
 
 
 if __name__ == "__main__":
