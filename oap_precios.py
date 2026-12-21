@@ -157,6 +157,12 @@ def _numero(s: str) -> float | None:
         return None
 
 
+def _fecha_boletin(boletin: str) -> str:
+    """BOLETIN_DIARIO_2026-12-16-3 -> 2026-12-16 (el sufijo -N es una nueva subida del mismo día)."""
+    m = re.search(r"\d{4}-\d{2}-\d{2}", boletin)
+    return m.group(0) if m else ""
+
+
 def _iso(d: str) -> str:
     dd, mm, yy = d.strip().split("/")
     return f"{yy}-{int(mm):02d}-{int(dd):02d}"
@@ -307,13 +313,16 @@ def consolidar(excel: bool = True) -> int:
 
     if excel:
         exportar_excel(filas)
-    global FECHA_MAS_RECIENTE
+    global FECHA_MAS_RECIENTE, FILAS
+    FILAS = filas
     con_precio = [r["fecha"] for r in filas if r["precio_bs"] != ""]
     FECHA_MAS_RECIENTE = max(con_precio) if con_precio else None
     return len(filas)
 
 
 FECHA_MAS_RECIENTE: str | None = None
+FILAS: list[dict] = []
+PCT_VACIO_MAX = 15.0        # % de precio_bs vacío en la última fecha a partir del cual la corrida es "parcial"
 
 
 def exportar_excel(filas: list[dict]) -> None:
@@ -357,28 +366,45 @@ def _ahora() -> str:
     return datetime.now(TZ_BO).isoformat(timespec="seconds")
 
 
-def revisar_campos(registros: list[dict]) -> list[str]:
-    """Campos críticos que fallaron o vinieron vacíos en los registros de esta corrida.
+def revisar_campos(registros: list[dict], filas: list[dict]) -> tuple[list[str], list[str]]:
+    """Campos críticos vacíos o fallidos. Devuelve (campos, alertas).
 
-    - fecha, ciudad, producto, unidad: se marcan si vienen vacíos en algún registro.
-    - precio_bs: "n.s.r." es normal en filas sueltas, así que solo se marca por ciudad,
-      cuando una ciudad no trae ningún precio en la fecha más reciente leída
-      ("precio_bs:COCHABAMBA"), o cuando una ciudad no aparece en esa fecha
-      ("ciudad:ORURO ausente")."""
-    if not registros:
-        return []
+    - fecha, ciudad, producto, unidad: se listan si vienen vacíos en algún registro leído en esta corrida.
+    - precio_bs: siempre se informa el % vacío ("n.s.r.") en la fecha más reciente del CSV consolidado,
+      con la mediana de los 20 días hábiles anteriores como referencia. Hay alerta si pasa de
+      PCT_VACIO_MAX, si una ciudad no trae ningún precio ese día o si una ciudad no aparece."""
     faltan = [c for c in CAMPOS_CRITICOS[:-1] if any(not str(r.get(c) or "").strip() for r in registros)]
-    ultima = max(r["fecha"] for r in registros if r.get("fecha"))
-    del_dia = [r for r in registros if r.get("fecha") == ultima]
+    alertas = [f"{c} vacío en registros nuevos" for c in faltan]
+    if not filas:
+        return faltan, alertas
+    por_fecha: dict[str, list] = defaultdict(list)
+    for r in filas:
+        por_fecha[r["fecha"]].append(r)
+    fechas = sorted(por_fecha)
+    ultima = fechas[-1]
+
+    def pct(fs):
+        return 100 * sum(1 for r in fs if r["precio_bs"] == "") / len(fs)
+
+    del_dia = por_fecha[ultima]
+    p = pct(del_dia)
+    previos = sorted(pct(por_fecha[f]) for f in fechas[-21:-1])
+    ref = f"; mediana 20 días previos {previos[len(previos) // 2]:.1f}%" if previos else ""
+    vacios = sum(1 for r in del_dia if r["precio_bs"] == "")
+    faltan.append(f"precio_bs: {p:.1f}% vacío el {ultima} ({vacios} de {len(del_dia)}{ref})")
+    if p > PCT_VACIO_MAX:
+        alertas.append(f"precio_bs {p:.1f}% vacío el {ultima} (límite {PCT_VACIO_MAX:.0f}%)")
     por_ciudad: dict[str, list] = defaultdict(list)
     for r in del_dia:
-        por_ciudad[normalizar_ciudad(r["ciudad"])].append(r.get("precio_bs"))
+        por_ciudad[r["ciudad"]].append(r["precio_bs"])
     for c in CIUDADES:
         if c not in por_ciudad:
-            faltan.append(f"ciudad:{c} ausente")
-        elif all(v in (None, "") for v in por_ciudad[c]):
-            faltan.append(f"precio_bs:{c}")
-    return faltan
+            faltan.append(f"ciudad: {c} ausente el {ultima}")
+            alertas.append(f"{c} ausente el {ultima}")
+        elif all(v == "" for v in por_ciudad[c]):
+            faltan.append(f"precio_bs: {c} sin ningún precio el {ultima}")
+            alertas.append(f"{c} sin ningún precio el {ultima}")
+    return faltan, alertas
 
 
 def escribir_status(estado: dict) -> None:
@@ -405,9 +431,11 @@ ENTRADA_REGISTRO = {
     "campos_criticos": CAMPOS_CRITICOS,
     "campo_fecha_dato": "fecha",
     "clave_primaria": ["fecha", "ciudad", "producto"],
-    "regla_estado": "error = excepción en la corrida o CSV sin precios; parcial = boletín con 404/error/sin datos, "
-                    "aviso del lector, campo crítico vacío, ciudad sin precios en la última fecha, o dato más "
-                    f"reciente con más de {DIAS_MAX_SIN_DATOS} días (sale con código 2); ok = lo demás",
+    "regla_estado": "error = excepción en la corrida o CSV sin precios (código 1); parcial = boletín con "
+                    "404/error/sin datos, aviso del lector, campo crítico vacío, precio_bs vacío en más del "
+                    f"{PCT_VACIO_MAX:.0f}% de la última fecha, una ciudad sin ningún precio o ausente ese día, o "
+                    f"dato más reciente con más de {DIAS_MAX_SIN_DATOS} días (este último, código 2); ok = lo demás. "
+                    "campos_faltantes_o_nulos siempre trae el % de precio_bs vacío de la última fecha",
 }
 
 
@@ -438,6 +466,8 @@ def main() -> int:
     ap.add_argument("--reprocesar", action="store_true", help="volver a leer los PDF de data/pdf")
     ap.add_argument("--consolidar", action="store_true", help="solo regenerar las salidas desde data/raw")
     ap.add_argument("--reintentar", action="store_true", help="volver a intentar boletines con error/404")
+    ap.add_argument("--desde", metavar="AAAA-MM-DD",
+                    help="volver a descargar y leer los boletines desde esa fecha (incluida)")
     ap.add_argument("--sin-excel", action="store_true")
     ap.add_argument("--registrar", action="store_true",
                     help="solo agregar/actualizar la entrada en scrapers_registry.json")
@@ -465,6 +495,10 @@ def main() -> int:
         elif not a.consolidar:
             hechos = {k for k, v in reg.items() if v["estado"] == "ok"
                       or (v["estado"] == "404" and not a.reintentar)}
+            if a.desde:
+                rehacer = {k for k in hechos if _fecha_boletin(k) >= a.desde}
+                hechos -= rehacer
+                log.info(f"--desde {a.desde}: se vuelven a descargar {len(rehacer)} boletines")
             lista = listar_boletines(hechos, a.historico)
             pendientes = [(b, u) for b, u in lista if b not in hechos]
             log.info(f"Boletines en el listado: {len(lista)} · pendientes: {len(pendientes)}")
@@ -505,7 +539,12 @@ def main() -> int:
                 FECHA_MAS_RECIENTE = max((r["fecha"] for r in csv.DictReader(f) if r["precio_bs"]), default=None)
         except Exception:
             pass
-    campos = revisar_campos(leidos)
+    try:
+        campos, alertas = revisar_campos(leidos, FILAS)
+    except Exception as e:                      # el status se escribe igual
+        campos, alertas = [], [f"no se pudo revisar la calidad: {type(e).__name__}: {e}"]
+        log.error("revisar_campos falló:\n%s", traceback.format_exc())
+    problemas += alertas
     if FECHA_MAS_RECIENTE is None and error is None:
         error = "No hay ningún precio en precios_diarios.csv"
     elif FECHA_MAS_RECIENTE and error is None:
@@ -514,7 +553,7 @@ def main() -> int:
             problemas.insert(0, f"el dato más reciente tiene {atraso} días (límite {DIAS_MAX_SIN_DATOS})")
     if error:
         estado = "error"
-    elif problemas or campos:
+    elif problemas:
         estado = "parcial"
     else:
         estado = "ok"

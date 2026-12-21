@@ -1,0 +1,9 @@
+{
+  "ultima_ejecucion_inicio": "2026-12-21T11:13:36-04:00",
+  "ultima_ejecucion_fin": "2026-12-21T11:13:36-04:00",
+  "estado": "error",
+  "registros_obtenidos": 0,
+  "fecha_dato_mas_reciente": "2026-12-18",
+  "campos_faltantes_o_nulos": [],
+  "mensaje_error": "KeyError: 'ciudad'"
+}

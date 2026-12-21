@@ -78,6 +78,17 @@ manteca, maní, maíz, quinua, sorgo, soya, trigo, tunta).
 - **Cambios de unidad:** algunos productos cambiaron de unidad durante el año: el tomate pasó de `Caja 21 Kg.`
   a `Kg.`, el aceite envasado de `12 Unid. (900 c.c.)` a `Botella 900 cc.` y la harina importada de
   `SACO 50 Kg.` a `SACO 46 Kg.`. **Filtra siempre por `producto` y `unidad`** antes de armar una serie.
+- **Vacíos de diciembre de 2026 (auditoría del 21-dic):** desde el boletín del 11-dic, el OAP marca "n.s.r."
+  28 combinaciones de producto y ciudad que antes cotizaba (sábalo en 8 ciudades; café molido, pacú, soya, trigo,
+  tunta, sorgo, maíz y otros en Cobija, Trinidad, Potosí, Sucre, Oruro y Tarija). Por eso el vacío diario pasó de
+  ~3,5% a ~9%. Además, Tarija el 15-dic y Cobija el 18-dic vienen enteras en "n.s.r.", y eso lleva esos días a
+  18,6% y 17,3%. Se comparó celda por celda con los PDF y se reprocesaron los boletines del 11 al 18-dic: el lector
+  no tiene errores, los vacíos están en la fuente. El boletín del 11-dic también borró precios de esas
+  combinaciones para el 7–10-dic que el del 10-dic sí traía; el CSV conserva esos valores, porque para cada día usa
+  el boletín más reciente que tenga dato.
+- **Archivos con sufijo:** cuando el OAP vuelve a subir un boletín, WordPress le agrega `-1`, `-2`, `-3`… al
+  nombre (por ejemplo `BOLETIN_DIARIO_2026-12-16-3.pdf` es la cuarta subida del 16-dic). El listado enlaza
+  siempre la última, y esa es la que se descarga.
 - **Errores de la fuente:** hay valores atípicos que vienen así en el PDF original. Por ejemplo, el huevo en Oruro
   aparece a Bs 9.900–10.200 por 300 unidades la semana del 17 al 21 de agosto de 2026, cuando lo normal es ~Bs 300.
   No se corrigen.
@@ -101,6 +112,7 @@ python oap_precios.py --historico   # recorre todo el listado
 python oap_precios.py --reprocesar  # vuelve a leer los PDF de data/pdf (sin internet)
 python oap_precios.py --consolidar  # solo regenera el CSV y el Excel desde data/raw
 python oap_precios.py --reintentar  # vuelve a probar los boletines que dieron 404
+python oap_precios.py --desde 2026-12-11   # vuelve a descargar y leer los boletines desde esa fecha
 ```
 
 El servidor del OAP se satura si se le piden muchos PDF seguidos. Por eso el script espera 1,5 s entre descargas.
@@ -110,9 +122,11 @@ El servidor del OAP se satura si se le piden muchos PDF seguidos. Por eso el scr
 Al final de cada corrida el script escribe `status.json` (UTF-8) con `ultima_ejecucion_inicio`,
 `ultima_ejecucion_fin`, `estado` (`ok` / `parcial` / `error`), `registros_obtenidos` (registros leídos de los
 boletines nuevos), `fecha_dato_mas_reciente` (última fecha con precio en el CSV), `campos_faltantes_o_nulos` y
-`mensaje_error`. Es `parcial` si un boletín dio 404, error o vino sin datos, si falta un campo crítico, si una
-ciudad no trae ningún precio en la última fecha, o si el dato más reciente tiene más de 7 días; en ese último caso
-el script sale con código 2. Una falla sale con código 1. El log va a `logs/oap_precios.log` (rotativo, UTF-8).
+`mensaje_error`. `campos_faltantes_o_nulos` siempre trae el % de `precio_bs` vacío en la última fecha, con la
+mediana de los 20 días hábiles anteriores como referencia (por ejemplo `precio_bs: 17.3% vacío el 2026-12-18 (88 de
+510; mediana 20 días previos 9.2%)`). Es `parcial` si un boletín dio 404, error o vino sin datos, si falta un campo
+crítico, si `precio_bs` está vacío en más del 15% de la última fecha, si una ciudad no trae ningún precio o no aparece
+ese día, o si el dato más reciente tiene más de 7 días; en ese último caso el script sale con código 2. Una falla sale con código 1. El log va a `logs/oap_precios.log` (rotativo, UTF-8).
 
 `python oap_precios.py --registrar` agrega o actualiza la entrada `oap-precios` en
 `..\scrapers_registry.json`, sin tocar las de los otros scrapers.
