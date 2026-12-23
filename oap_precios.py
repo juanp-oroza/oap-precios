@@ -33,6 +33,8 @@ import unicodedata
 from collections import defaultdict
 import json
 import logging
+import shutil
+import subprocess
 import traceback
 from logging.handlers import RotatingFileHandler
 from datetime import datetime, timedelta, timezone
@@ -63,10 +65,10 @@ DIAS_MAX_SIN_DATOS = 7      # si el dato más reciente es más viejo, la corrida
 log = logging.getLogger("oap_precios")
 
 
-def configurar_log() -> None:
+def configurar_log(ruta: Path = LOG) -> None:
     LOG_DIR.mkdir(parents=True, exist_ok=True)
     fmt = logging.Formatter("%(asctime)s %(levelname)s %(message)s", "%Y-%m-%d %H:%M:%S")
-    archivo = RotatingFileHandler(LOG, maxBytes=2_000_000, backupCount=5, encoding="utf-8")
+    archivo = RotatingFileHandler(ruta, maxBytes=2_000_000, backupCount=5, encoding="utf-8")
     archivo.setFormatter(fmt)
     consola = logging.StreamHandler(sys.stdout)
     consola.setFormatter(logging.Formatter("%(message)s"))
@@ -322,6 +324,7 @@ def consolidar(excel: bool = True) -> int:
 
 FECHA_MAS_RECIENTE: str | None = None
 FILAS: list[dict] = []
+LISTADO_VISTO: list[tuple[str, str]] = []   # boletines vistos en el listado del OAP en esta corrida
 PCT_VACIO_MAX = 15.0        # % de precio_bs vacío en la última fecha a partir del cual la corrida es "parcial"
 
 
@@ -357,6 +360,20 @@ def procesar(boletin: str, ruta_pdf: Path, reg: dict, url: str = "") -> tuple[li
                     "fecha_proceso": datetime.now().isoformat(timespec="seconds")}
     log.info(f"  {boletin}: {len(registros)} registros")
     return registros, avisos
+
+
+def dias_habiles_sin_boletin(ultima: str, hoy) -> list[str]:
+    """Días hábiles (lunes a viernes) después de `ultima` y antes de `hoy` que no tienen dato.
+
+    El día de hoy no cuenta: el OAP suele publicar el boletín del día recién en la noche o al
+    día siguiente. No conoce feriados; un feriado aparece como día faltante."""
+    d = datetime.strptime(ultima, "%Y-%m-%d").date() + timedelta(days=1)
+    faltan = []
+    while d < hoy:
+        if d.weekday() < 5:
+            faltan.append(d.isoformat())
+        d += timedelta(days=1)
+    return faltan
 
 
 # --------------------------------------------------------------------------- #
@@ -412,18 +429,97 @@ def escribir_status(estado: dict) -> None:
 
 
 # --------------------------------------------------------------------------- #
+# Sincronización local (tarea de Windows): trae lo que corrió GitHub Actions
+# --------------------------------------------------------------------------- #
+SYNC_LOG = LOG_DIR / "sincronizar.log"
+SYNC_ESTADO = LOG_DIR / "ultima_sincronizacion.json"   # logs/ no se sube a git
+HORA_BOT = (19, 40)          # cron de GitHub Actions: lunes a viernes 19:40 (hora de Bolivia)
+GRACIA_BOT_H = 12            # GitHub suele atrasar las corridas programadas varias horas
+
+
+def _git() -> str:
+    for c in (shutil.which("git"), r"C:\Program Files\Git\cmd\git.exe", r"C:\Program Files\Git\bin\git.exe"):
+        if c and Path(c).exists():
+            return c
+    raise FileNotFoundError("no se encontró git.exe")
+
+
+def ultima_corrida_esperada(ahora: datetime) -> datetime:
+    """Última corrida programada del bot (L–V 19:40) que ya debería haber terminado, con la gracia incluida."""
+    t = ahora - timedelta(hours=GRACIA_BOT_H)
+    c = t.replace(hour=HORA_BOT[0], minute=HORA_BOT[1], second=0, microsecond=0)
+    if c > t:
+        c -= timedelta(days=1)
+    while c.weekday() >= 5:
+        c -= timedelta(days=1)
+    return c
+
+
+def sincronizar() -> int:
+    """git pull --ff-only y revisión del status.json que dejó el bot. No modifica status.json
+    (es un archivo versionado: tocarlo rompería el próximo pull). Códigos: 0 ok, 1 falla del pull
+    o status en error, 2 el bot no ha corrido cuando debía."""
+    inicio = _ahora()
+    resultado = {"inicio": inicio, "pull": None, "estado_bot": None, "status_fin": None,
+                 "fecha_dato_mas_reciente": None, "codigo": 0, "mensaje": None}
+    try:
+        git = _git()
+        for intento in range(3):
+            p = subprocess.run([git, "pull", "--ff-only"], cwd=RAIZ, capture_output=True,
+                               text=True, encoding="utf-8", errors="replace", timeout=180)
+            salida = (p.stdout + p.stderr).strip()
+            log.info(f"git pull (intento {intento + 1}): código {p.returncode} · {salida[-300:]}")
+            if p.returncode == 0:
+                break
+            time.sleep(10 * 2 ** intento)       # 10, 20, 40 s
+        resultado["pull"] = "ok" if p.returncode == 0 else f"falló: {salida[-200:]}"
+        if p.returncode != 0:
+            resultado["codigo"] = 1
+            resultado["mensaje"] = "git pull falló"
+        st = json.loads(STATUS.read_text(encoding="utf-8"))
+        resultado.update(estado_bot=st.get("estado"), status_fin=st.get("ultima_ejecucion_fin"),
+                         fecha_dato_mas_reciente=st.get("fecha_dato_mas_reciente"))
+        fin = datetime.fromisoformat(st["ultima_ejecucion_fin"])
+        esperada = ultima_corrida_esperada(datetime.now(TZ_BO))
+        if fin < esperada - timedelta(hours=1):
+            resultado["codigo"] = resultado["codigo"] or 2
+            resultado["mensaje"] = (resultado["mensaje"] or "") + (
+                f" el bot no corre desde {st['ultima_ejecucion_fin']} (se esperaba una corrida el "
+                f"{esperada:%Y-%m-%d %H:%M}); revisar la pestaña Actions del repo").strip()
+        if st.get("estado") == "error":
+            resultado["codigo"] = 1
+            resultado["mensaje"] = (resultado["mensaje"] or "") + f" status.json del bot en error: {st.get('mensaje_error')}"
+        elif st.get("estado") == "parcial":
+            log.warning(f"status.json del bot en parcial: {st.get('mensaje_error')}")
+    except Exception as e:
+        resultado["codigo"] = 1
+        resultado["mensaje"] = f"{type(e).__name__}: {e}"[:300]
+        log.error("Falla de la sincronización:\n%s", traceback.format_exc())
+    resultado["fin"] = _ahora()
+    SYNC_ESTADO.write_text(json.dumps(resultado, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    nivel = logging.INFO if resultado["codigo"] == 0 else logging.ERROR
+    log.log(nivel, f"sincronización: código {resultado['codigo']} · bot {resultado['estado_bot']} · "
+                   f"dato más reciente {resultado['fecha_dato_mas_reciente']}"
+                   + (f" · {resultado['mensaje']}" if resultado["mensaje"] else ""))
+    return resultado["codigo"]
+
+
+# --------------------------------------------------------------------------- #
 # Registro central de scrapers (scrapers_registry.json)
 # --------------------------------------------------------------------------- #
 ENTRADA_REGISTRO = {
     "id": "oap-precios",
     "nombre": "OAP – Precios mayoristas diarios de productos agropecuarios",
     "fuente": LISTADO,
-    # Corre en GitHub Actions, no en el Programador de tareas de Windows
-    "tarea_windows": None,
-    "ejecucion": "GitHub Actions: .github/workflows/actualizar.yml (repo juanp-oroza/oap-precios); "
-                 "los datos y status.json llegan a la PC con git pull",
+    # El scraper corre en GitHub Actions; la tarea de Windows solo trae los datos con git pull
+    "tarea_windows": "\\Scraping\\OAP sincronizar",
+    "horario_programado": "02:15 todos los días (America/La_Paz): oap_precios.py --sincronizar (git pull y "
+                          "revisión de status.json). El scraper corre en GitHub Actions L–V 19:40",
+    "ejecucion": "GitHub Actions: .github/workflows/actualizar.yml (repo juanp-oroza/oap-precios) escribe "
+                 "status.json y los datos; la tarea de Windows los baja a la PC",
     "ruta_proyecto": str(RAIZ),
     "ruta_logs": str(LOG_DIR),
+    "archivo_sincronizacion": str(SYNC_ESTADO),
     "archivo_status": str(STATUS),
     "archivos_salida": [str(SALIDA), str(CATALOGO), str(REGISTRO), str(EXCEL)],
     "frecuencia_esperada": "diaria, lunes a viernes a las 19:40 (hora de Bolivia); "
@@ -469,9 +565,14 @@ def main() -> int:
     ap.add_argument("--desde", metavar="AAAA-MM-DD",
                     help="volver a descargar y leer los boletines desde esa fecha (incluida)")
     ap.add_argument("--sin-excel", action="store_true")
+    ap.add_argument("--sincronizar", action="store_true",
+                    help="solo git pull y revisión de status.json (lo usa la tarea de Windows)")
     ap.add_argument("--registrar", action="store_true",
                     help="solo agregar/actualizar la entrada en scrapers_registry.json")
     a = ap.parse_args()
+    if a.sincronizar:
+        configurar_log(SYNC_LOG)
+        return sincronizar()
     configurar_log()
     if a.registrar:
         registrar()
@@ -500,6 +601,7 @@ def main() -> int:
                 hechos -= rehacer
                 log.info(f"--desde {a.desde}: se vuelven a descargar {len(rehacer)} boletines")
             lista = listar_boletines(hechos, a.historico)
+            LISTADO_VISTO[:] = lista
             pendientes = [(b, u) for b, u in lista if b not in hechos]
             log.info(f"Boletines en el listado: {len(lista)} · pendientes: {len(pendientes)}")
             for boletin, url in pendientes:
@@ -551,6 +653,14 @@ def main() -> int:
         atraso = (datetime.now(TZ_BO).date() - datetime.strptime(FECHA_MAS_RECIENTE, "%Y-%m-%d").date()).days
         if atraso > DIAS_MAX_SIN_DATOS:
             problemas.insert(0, f"el dato más reciente tiene {atraso} días (límite {DIAS_MAX_SIN_DATOS})")
+        faltan_dias = dias_habiles_sin_boletin(FECHA_MAS_RECIENTE, datetime.now(TZ_BO).date())
+        if faltan_dias:
+            publicados = {_fecha_boletin(b) for b, _ in LISTADO_VISTO}
+            no_pub = [d for d in faltan_dias if d not in publicados]
+            detalle = ", ".join(faltan_dias)
+            causa = ("el OAP aún no lo publica" if len(no_pub) == len(faltan_dias)
+                     else "está en el listado pero no se pudo leer")
+            problemas.append(f"falta el boletín de {detalle} ({causa}; puede ser feriado)")
     if error:
         estado = "error"
     elif problemas:

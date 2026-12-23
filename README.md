@@ -13,7 +13,7 @@ lee sus tablas y las convierte en un CSV en formato largo, listo para análisis.
 | **Boletines procesados** | 233 (enero – diciembre 2026) |
 | **Cobertura con precios** | Santa Cruz: 5-ene-2026 → hoy · La Paz: 19-may-2026 → hoy · El Alto, Tarija, Sucre, Potosí, Oruro, Cobija y Trinidad: 20-jul-2026 → hoy · Cochabamba: 4-ago-2026 → hoy (regular desde el 17-ago) |
 | **Frecuencia** | Diaria (días hábiles) |
-| **Actualización** | Automática, de lunes a viernes a las 19:40 (hora de Bolivia), vía GitHub Actions |
+| **Actualización** | Automática, de lunes a viernes a las 19:40 (hora de Bolivia), vía GitHub Actions; la PC baja los datos a las 02:15 (tarea `\Scraping\OAP sincronizar`) |
 | **Fuente original** | Ministerio de Producción Sostenible, Medio Ambiente y Agua – OAP, [oap.produccion.gob.bo](https://oap.produccion.gob.bo/boletin-diario-page/) |
 | **Autor** | Juan Pablo Oroza Zambrana |
 
@@ -113,6 +113,7 @@ python oap_precios.py --reprocesar  # vuelve a leer los PDF de data/pdf (sin int
 python oap_precios.py --consolidar  # solo regenera el CSV y el Excel desde data/raw
 python oap_precios.py --reintentar  # vuelve a probar los boletines que dieron 404
 python oap_precios.py --desde 2026-12-11   # vuelve a descargar y leer los boletines desde esa fecha
+python oap_precios.py --sincronizar        # solo git pull y revisión de status.json (tarea de Windows)
 ```
 
 El servidor del OAP se satura si se le piden muchos PDF seguidos. Por eso el script espera 1,5 s entre descargas.
@@ -127,6 +128,29 @@ mediana de los 20 días hábiles anteriores como referencia (por ejemplo `precio
 510; mediana 20 días previos 9.2%)`). Es `parcial` si un boletín dio 404, error o vino sin datos, si falta un campo
 crítico, si `precio_bs` está vacío en más del 15% de la última fecha, si una ciudad no trae ningún precio o no aparece
 ese día, o si el dato más reciente tiene más de 7 días; en ese último caso el script sale con código 2. Una falla sale con código 1. El log va a `logs/oap_precios.log` (rotativo, UTF-8).
+
+Además, si el dato más reciente es anterior al último día hábil (sin contar hoy), el estado es `parcial` con el
+mensaje `falta el boletín de AAAA-MM-DD`, que aclara si el OAP todavía no lo publicó. El script no conoce los
+feriados, así que un feriado también aparece como día faltante.
+
+### Corrida automática
+
+El scraper corre en **GitHub Actions** (`.github/workflows/actualizar.yml`) de lunes a viernes a las 19:40, aunque
+GitHub suele atrasar varias horas las corridas programadas. El bot guarda los datos y `status.json` en el repo.
+
+En la PC, la tarea **`\Scraping\OAP sincronizar`** del Programador de tareas corre todos los días a las 02:15
+`oap_precios.py --sincronizar`, que hace `git pull --ff-only` y revisa el `status.json` del bot sin modificarlo.
+Sale con código 1 si falla el pull o el bot está en `error`, y con código 2 si el bot no corrió cuando debía. Deja
+su resultado en `logs/ultima_sincronizacion.json` y `logs/sincronizar.log`. Para registrarla (una sola vez):
+
+```
+cd "C:\Users\juanp\.06 Datos y código\Data sets\Scraping\OAP"
+powershell -ExecutionPolicy Bypass -File registrar_tarea.ps1
+```
+
+Para probarla sin esperar: `Start-ScheduledTask -TaskPath "\Scraping\" -TaskName "OAP sincronizar"`. Necesita que
+la sesión de Windows esté iniciada, aunque puede estar bloqueada. Si tienes cambios sin subir en archivos del repo,
+el pull falla: súbelos o descártalos primero.
 
 `python oap_precios.py --registrar` agrega o actualiza la entrada `oap-precios` en
 `..\scrapers_registry.json`, sin tocar las de los otros scrapers.
