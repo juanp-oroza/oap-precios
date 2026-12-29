@@ -1,11 +1,11 @@
 {
-  "ultima_ejecucion_inicio": "2026-12-25T23:22:45-04:00",
-  "ultima_ejecucion_fin": "2026-12-25T23:22:57-04:00",
-  "estado": "ok",
+  "ultima_ejecucion_inicio": "2026-12-29T00:57:37-04:00",
+  "ultima_ejecucion_fin": "2026-12-29T00:57:47-04:00",
+  "estado": "parcial",
   "registros_obtenidos": 0,
   "fecha_dato_mas_reciente": "2026-12-24",
   "campos_faltantes_o_nulos": [
     "precio_bs: 10.0% vacío el 2026-12-24 (51 de 510; mediana 20 días previos 9.2%)"
   ],
-  "mensaje_error": null
+  "mensaje_error": "falta el boletín de 2026-12-25, 2026-12-28 (el OAP aún no lo publica; puede ser feriado)"
 }
