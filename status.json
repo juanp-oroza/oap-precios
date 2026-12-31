@@ -1,11 +1,11 @@
 {
-  "ultima_ejecucion_inicio": "2026-12-29T23:44:44-04:00",
-  "ultima_ejecucion_fin": "2026-12-29T23:45:07-04:00",
+  "ultima_ejecucion_inicio": "2026-12-30T23:53:16-04:00",
+  "ultima_ejecucion_fin": "2026-12-30T23:53:31-04:00",
   "estado": "ok",
   "registros_obtenidos": 1530,
-  "fecha_dato_mas_reciente": "2026-12-29",
+  "fecha_dato_mas_reciente": "2026-12-30",
   "campos_faltantes_o_nulos": [
-    "precio_bs: 8.2% vacío el 2026-12-29 (42 de 510; mediana 20 días previos 9.2%)"
+    "precio_bs: 8.0% vacío el 2026-12-30 (41 de 510; mediana 20 días previos 9.2%)"
   ],
   "mensaje_error": null
 }
